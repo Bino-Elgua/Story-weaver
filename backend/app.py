@@ -6,6 +6,7 @@ StoryWeaver Backend — Flask API for chat, book generation, and payments
 import os
 import json
 import sqlite3
+import logging
 from datetime import datetime
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
@@ -15,8 +16,18 @@ import requests
 import stripe
 from werkzeug.utils import secure_filename
 
+# Import our custom modules
+from book_generator import BookGenerator
+from email_sender import EmailSender
+from image_generator import ImageGenerator
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+
 # Load env
-load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
+env_path = os.path.join(os.path.dirname(__file__), '..', '.env')
+load_dotenv(env_path)
 
 app = Flask(__name__)
 CORS(app)
@@ -28,6 +39,11 @@ app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max
 
 # Initialize DB
 db = SQLAlchemy(app)
+
+# Initialize services
+book_gen = BookGenerator()
+email_sender = EmailSender()
+image_gen = ImageGenerator()
 
 # Stripe config
 stripe.api_key = os.getenv('STRIPE_SECRET_KEY', 'sk_test_dummy')
@@ -182,23 +198,55 @@ def update_story(story_id):
 def generate_book(story_id):
     """
     Generate EPUB from story
-    TODO: Call book generation service
     """
     story = Story.query.get(story_id)
     if not story:
         return jsonify({'error': 'Not found'}), 404
     
-    story.status = 'generating'
-    db.session.commit()
+    try:
+        story.status = 'generating'
+        db.session.commit()
+        
+        # Extract chapters from content
+        chapters = book_gen.extract_chapters(story.content)
+        
+        # Generate images if enabled
+        if os.getenv('GENERATE_ILLUSTRATIONS', 'true').lower() == 'true':
+            log.info("Generating illustrations...")
+            chapters = image_gen.generate_for_chapters(chapters)
+        
+        # Generate EPUB
+        log.info(f"Generating EPUB for story {story_id}: {story.title}")
+        epub_path = book_gen.generate_epub(
+            story_id,
+            story.title,
+            chapters,
+            author='StoryWeaver Author'
+        )
+        
+        if not epub_path:
+            story.status = 'error'
+            db.session.commit()
+            return jsonify({'error': 'Failed to generate EPUB'}), 500
+        
+        # Update story
+        story.book_path = epub_path
+        story.status = 'complete'
+        story.chapters = chapters
+        db.session.commit()
+        
+        return jsonify({
+            'id': story.id,
+            'status': 'complete',
+            'book_path': epub_path,
+            'message': 'Book generated successfully'
+        })
     
-    # TODO: Queue book generation task
-    # For now, just mark as processing
-    
-    return jsonify({
-        'id': story.id,
-        'status': 'generating',
-        'message': 'Book generation started'
-    })
+    except Exception as e:
+        log.error(f"Error generating book: {e}")
+        story.status = 'error'
+        db.session.commit()
+        return jsonify({'error': str(e)}), 500
 
 @app.route('/api/stripe/checkout', methods=['POST'])
 def stripe_checkout():
@@ -222,6 +270,52 @@ def stripe_checkout():
             cancel_url='http://localhost:8080/cancel',
         )
         return jsonify({'session_id': session.id})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/stories/<int:story_id>/send-to-kindle', methods=['POST'])
+def send_to_kindle(story_id):
+    """Send generated book to Kindle"""
+    story = Story.query.get(story_id)
+    if not story:
+        return jsonify({'error': 'Not found'}), 404
+    
+    if not story.book_path:
+        return jsonify({'error': 'No book generated yet'}), 400
+    
+    data = request.json
+    kindle_email = data.get('kindle_email')
+    
+    if not kindle_email:
+        return jsonify({'error': 'Kindle email required'}), 400
+    
+    try:
+        success = email_sender.send_to_kindle(
+            story.book_path,
+            kindle_email,
+            story.title
+        )
+        
+        if success:
+            return jsonify({
+                'success': True,
+                'message': f'Book sent to {kindle_email}'
+            })
+        else:
+            return jsonify({'error': 'Failed to send email'}), 500
+    
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/stories/<int:story_id>/download', methods=['GET'])
+def download_book(story_id):
+    """Download generated book"""
+    story = Story.query.get(story_id)
+    if not story or not story.book_path:
+        return jsonify({'error': 'Book not found'}), 404
+    
+    try:
+        return send_file(story.book_path, as_attachment=True)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
