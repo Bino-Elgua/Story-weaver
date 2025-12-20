@@ -113,22 +113,27 @@ def chat():
         return jsonify({'error': 'No message'}), 400
     
     try:
-        # Send to Ollama
+        # Send to Ollama with longer timeout
+        log.info(f"Chat request: {message[:50]}...")
         resp = requests.post(
             f"{OLLAMA_HOST}/api/generate",
             json={
                 'model': OLLAMA_MODEL,
                 'prompt': message,
-                'stream': False
+                'stream': False,
+                'num_predict': 128  # Limit response length for speed
             },
-            timeout=60
+            timeout=180  # Longer timeout for model inference
         )
         
         if resp.status_code != 200:
-            return jsonify({'error': 'Ollama error'}), 503
+            log.error(f"Ollama error: {resp.status_code} - {resp.text}")
+            return jsonify({'error': f'Ollama error: {resp.status_code}'}), 503
         
         result = resp.json()
-        ai_response = result.get('response', '')
+        ai_response = result.get('response', 'No response')
+        
+        log.info(f"Response generated: {ai_response[:50]}...")
         
         return jsonify({
             'response': ai_response,
@@ -136,7 +141,11 @@ def chat():
             'timestamp': datetime.utcnow().isoformat()
         })
     
+    except requests.exceptions.Timeout:
+        log.error("Ollama request timeout")
+        return jsonify({'error': 'Request timeout - model too slow or not running'}), 504
     except Exception as e:
+        log.error(f"Chat error: {str(e)}")
         return jsonify({'error': str(e)}), 500
 
 @app.route('/api/stories', methods=['POST'])
